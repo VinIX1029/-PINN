@@ -1,0 +1,602 @@
+import pandas as pd
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.optim as optim
+import torch.autograd as autograd
+from sklearn.preprocessing import MinMaxScaler
+from torch.utils.data import TensorDataset, DataLoader, random_split
+import os
+import matplotlib.pyplot as plt
+import time # 학습 시간 측정용
+
+# ==============================================================================
+# 0. 전역 설정 및 하이퍼파라미터
+# ==============================================================================
+
+# GPU 사용 가능 여부 확인 및 디바이스 설정
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print(f"🔥 사용하는 디바이스: {DEVICE}")
+
+# 물리 상수 및 PINN 학습 가중치 (VInIX가 튜닝할 부분!)
+PARAMS = {
+    # 물리 상수 (PDE 방정식용)
+    'A': 1.0e6,           # 아레니우스 빈도 인자
+    'Ea': 5.0e4,          # 활성화 에너지 (J/mol)
+    'R': 8.314,           # 기체 상수 (J/(mol·K))
+    'T_pc_physical': 300.0, # 물리적 연소 임계 온도 (K) - **스케일링 필요!**
+    'D': 0.1,             # 열 확산 계수 (임의값, 조절 필요)
+    'Q': 10.0,            # 단위 연료당 방출 열량 (임의값, 조절 필요)
+    'u_x': 0.01,          # 바람 벡터 (x방향 성분, 양수면 오른쪽으로 바람)
+    'u_y': 0.01,          # 바람 벡터 (y방향 성분, 양수면 위쪽으로 바람)
+
+    # PINN 손실 가중치 (가장 중요하게 튜닝할 부분!)
+    'w_data': 1.0,        # 관측 데이터 손실 가중치
+    'w_pde': 0.01,        # PDE 잔차 손실 가중치 (물리 법칙 준수) - 중요! 낮게 시작하여 올릴 것
+    'w_ic': 1.0,          # 초기 조건 손실 가중치
+    'w_bc': 1.0,          # 경계 조건 손실 가중치
+
+    # 초기/경계 조건의 실제 물리 값 - **이 값들이 scaler_TF에 의해 스케일링됨!**
+    'IC_INITIAL_T_PHYSICAL': 295.0, # 초기 상태의 실제 온도 (K)
+    'IC_INITIAL_F_PHYSICAL': 1.0,   # 초기 상태의 실제 연료량 (정규화된 값 등)
+    'BC_BOUNDARY_T_PHYSICAL': 290.0, # 경계면의 실제 온도 (K)
+}
+
+# 신경망 구조 (입력층, 은닉층1, 은닉층2, ..., 출력층)
+# 입력: x, y, t, cloud_cover (4개)
+# 출력: T (온도), F (연료량) (2개)
+NN_LAYERS = [4, 64, 64, 64, 2] # 은닉층 개수, 노드 수 조절 가능
+
+# 학습 설정
+NUM_EPOCHS = 5000
+LEARNING_RATE = 1e-3
+BATCH_SIZE = 128
+TRAIN_SPLIT_RATIO = 0.8 # 훈련 데이터 비율 (나머지는 검증 데이터)
+
+# 포인트 샘플링 개수
+NUM_COLLOCATION_POINTS = 5000 # PDE 잔차 계산을 위한 공간-시간 포인트
+NUM_IC_POINTS = 1000          # 초기 조건 계산을 위한 포인트
+NUM_BC_POINTS = 1000          # 경계 조건 계산을 위한 포인트
+
+# Early Stopping 설정
+PATIENCE = 200 # 검증 손실이 개선되지 않아도 기다릴 에폭 수
+MIN_DELTA = 1e-6 # 개선으로 인정할 최소 변화량
+
+# ==============================================================================
+# 1. 데이터 로드 및 전처리 (5개 CSV 파일 통합 및 개선)
+# ==============================================================================
+
+# CSV 파일명 정의 (VInIX의 파일명에 맞춰주세요!)
+FILE_NAMES = {
+    "satellite": 'd_satelliteData.csv',
+    "cloud": 'cloudCoverage.csv',
+    "originale": 'datasetPreconfigured_originale.csv',
+    "colomba": 'datasetPreConfigured_Colomba.csv',
+    "configured": 'datasetPreConfigured.csv'
+}
+
+# 최종 병합 후, 입력 및 타겟으로 사용할 컬럼명 정의 - **여기를 실제 데이터에 맞춰 수정해주세요!**
+# 예시: satelliteData.csv에 'temperature' 컬럼, cloudCoverage.csv에 'cloud_cover' 컬럼이 있었다면,
+# 병합 후 이 컬럼들은 'temperature_sat', 'cloud_cover_cloud'와 같이 이름이 바뀔 수 있습니다.
+# final_merged_df.columns.tolist()로 확인 후 정확히 기입해야 합니다.
+COL_INPUT_FEATURES = ['x', 'y', 't', 'cloud_cover_cloud']
+COL_TARGET_T = 'temperature_sat'
+COL_TARGET_F = 'fuel_sat'
+# 만약 preconfigured 데이터셋에 유용한 추가 특성이 있다면, COL_INPUT_FEATURES에 추가 가능.
+
+
+print("\n--- 1. 데이터 로드 및 전처리 시작 ---")
+
+try:
+    # 1.1 각 CSV 파일 불러오기
+    loaded_dfs = {}
+    for key, filename in FILE_NAMES.items():
+        if os.path.exists(filename):
+            loaded_dfs[key] = pd.read_csv(filename)
+            print(f"'{filename}' 로드 성공! ({key})")
+        else:
+            print(f"🚨 '{filename}' 파일을 찾을 수 없습니다! 건너뜝니다.")
+            loaded_dfs[key] = pd.DataFrame() # 빈 데이터프레임으로 대체 (병합 시 영향 최소화)
+
+    # 1.2 핵심 데이터부터 순차적으로 병합 (컬럼명 충돌 처리 개선)
+    final_merged_df = loaded_dfs["satellite"]
+    if final_merged_df.empty: # satelliteData가 없으면 초기 데이터프레임 설정
+        final_merged_df = pd.DataFrame(columns=['x', 'y', 't']) # 기본 컬럼으로 초기화
+        print("🚩 'satelliteData.csv' 파일이 없어 기본 데이터프레임으로 초기화합니다.")
+
+    # cloudCoverage 병합
+    if not loaded_dfs["cloud"].empty:
+        final_merged_df = pd.merge(final_merged_df, loaded_dfs["cloud"],
+                                   on=['x', 'y', 't'], how='outer', suffixes=('_sat', '_cloud'))
+        print(f"'cloudCoverage.csv' 병합 완료. (크기: {final_merged_df.shape})")
+
+    # 나머지 preconfigured 데이터셋들 병합
+    for key in ["originale", "colomba", "configured"]:
+        if not loaded_dfs[key].empty:
+            final_merged_df = pd.merge(final_merged_df, loaded_dfs[key],
+                                       on=['x', 'y', 't'], how='outer', suffixes=('', f'_{key[:3]}'))
+            print(f"'{FILE_NAMES[key]}' 병합 완료. (크기: {final_merged_df.shape})")
+
+    print(f"\n🚀 모든 CSV 파일 병합 완료! 최종 데이터프레임 크기: {final_merged_df.shape}")
+    print("🔔 최종 병합 데이터프레임 컬럼 목록 (꼭 확인해서 COL_INPUT_FEATURES 등 수정!):\n",
+          final_merged_df.columns.tolist())
+
+    # 1.3 결측치 (NaN) 처리 개선
+    # 'x', 'y', 't' 키는 NaN 없어야 하므로, 해당 키가 NaN인 행은 제거
+    initial_rows = len(final_merged_df)
+    final_merged_df.dropna(subset=['x', 'y', 't'], inplace=True)
+    if len(final_merged_df) < initial_rows:
+        print(f"⚠️ x, y, t 키에 NaN이 있는 {initial_rows - len(final_merged_df)}개 행 제거됨.")
+
+    # 그 외 숫자형 컬럼의 NaN은 해당 컬럼의 평균으로 채우기
+    # 데이터 타입이 숫자형이 아니거나, 이미 완벽하게 채워진 컬럼 제외
+    for col in final_merged_df.columns:
+        if col not in ['x', 'y', 't'] and final_merged_df[col].dtype in ['float64', 'int64']:
+            if final_merged_df[col].isnull().any():
+                final_merged_df[col].fillna(final_merged_df[col].mean(), inplace=True)
+    print("결측치 처리 완료.")
+
+    # 1.4 입력 변수들과 타깃 변수 추출 및 스케일링
+    # 지정된 컬럼들이 final_merged_df에 실제로 존재하는지 확인
+    for col_name in COL_INPUT_FEATURES + [COL_TARGET_T, COL_TARGET_F]:
+        if col_name not in final_merged_df.columns:
+            raise KeyError(f"지정된 컬럼 '{col_name}'이(가) 최종 데이터프레임에 존재하지 않습니다. COL_INPUT_FEATURES, COL_TARGET_T, COL_TARGET_F를 수정해주세요.")
+
+    X_raw = final_merged_df[COL_INPUT_FEATURES].values
+    T_true = final_merged_df[COL_TARGET_T].values.reshape(-1, 1)
+    F_true = final_merged_df[COL_TARGET_F].values.reshape(-1, 1)
+
+    scaler_X = MinMaxScaler() # 입력 피처 스케일러
+    scaler_TF = MinMaxScaler() # 온도/연료 타겟 스케일러
+
+    X_scaled = scaler_X.fit_transform(X_raw)
+    TF_scaled = scaler_TF.fit_transform(np.hstack((T_true, F_true))) # 온도와 연료 함께 스케일링
+
+    # 넘파이 -> 토치 tensor 변환
+    X_tensor = torch.tensor(X_scaled, dtype=torch.float32).to(DEVICE)
+    T_tensor = torch.tensor(TF_scaled[:, 0], dtype=torch.float32).unsqueeze(1).to(DEVICE)
+    F_tensor = torch.tensor(TF_scaled[:, 1], dtype=torch.float32).unsqueeze(1).to(DEVICE)
+
+    # 데이터셋 분할 (훈련/검증)
+    full_dataset = TensorDataset(X_tensor, T_tensor, F_tensor)
+    train_size = int(TRAIN_SPLIT_RATIO * len(full_dataset))
+    val_size = len(full_dataset) - train_size
+    train_dataset, val_dataset = random_split(full_dataset, [train_size, val_size])
+
+    train_dataloader = DataLoader(train_dataset, batch_size=BATCH_SIZE, shuffle=True)
+    val_dataloader = DataLoader(val_dataset, batch_size=BATCH_SIZE, shuffle=False) # 검증 데이터는 섞지 않음
+
+    print(f"데이터셋 준비 완료! (총 {len(full_dataset)} 포인트, 훈련 {len(train_dataset)}, 검증 {len(val_dataset)})")
+
+    # 1.5. PARAMS에 스케일링된 물리값 업데이트 (개선점: 정확한 T_pc 스케일링)
+    # 물리값들을 스케일링해서 PARAMS에 저장
+    # scaler_TF는 (온도, 연료) 두 컬럼에 대해 훈련되었음을 인지해야 함.
+    # 즉, transform([T_physical, some_dummy_F]) -> [T_scaled, F_scaled]
+    PARAMS['T_pc_scaled'] = scaler_TF.transform(np.array([[PARAMS['T_pc_physical'], 0.5]]))[0, 0] # F는 임의값 (0~1)
+    PARAMS['IC_INITIAL_T_SCALED'] = scaler_TF.transform(np.array([[PARAMS['IC_INITIAL_T_PHYSICAL'], 0.5]]))[0, 0]
+    PARAMS['IC_INITIAL_F_SCALED'] = scaler_TF.transform(np.array([[0.5, PARAMS['IC_INITIAL_F_PHYSICAL']]]))[0, 1] # 연료도 유사하게 스케일링
+    PARAMS['BC_BOUNDARY_T_SCALED'] = scaler_TF.transform(np.array([[PARAMS['BC_BOUNDARY_T_PHYSICAL'], 0.5]]))[0, 0]
+
+    print(f"물리 상수 스케일링 완료: T_pc_scaled={PARAMS['T_pc_scaled']:.4f}, "
+          f"IC_T_scaled={PARAMS['IC_INITIAL_T_SCALED']:.4f}, "
+          f"BC_T_scaled={PARAMS['BC_BOUNDARY_T_SCALED']:.4f}")
+
+except FileNotFoundError as e:
+    print(f"❌ 데이터 로드 실패: {e}. 파일을 확인해주세요.")
+    exit()
+except KeyError as e:
+    print(f"❌ 병합된 데이터프레임에서 컬럼을 찾을 수 없습니다: {e}. 'COL_INPUT_FEATURES', 'COL_TARGET_T', 'COL_TARGET_F'를 정확히 수정해주세요.")
+    exit()
+except Exception as e:
+    print(f"❌ 데이터 로드 또는 전처리 중 알 수 없는 오류 발생: {e}")
+    exit()
+
+print("--- 1. 데이터 로드 및 전처리 완료 ---")
+
+# ==============================================================================
+# 2. PINN 모델 정의 (활성화 함수 SiLU로 변경)
+# ==============================================================================
+
+class PINN(nn.Module):
+    def __init__(self, layers):
+        super().__init__()
+        self.activation = nn.SiLU() # 활성화 함수 SiLU (Swish)로 변경, tanh보다 성능 좋은 경우 많음
+        nets = []
+        for i in range(len(layers) - 2):
+            nets.append(nn.Linear(layers[i], layers[i+1]))
+            nets.append(self.activation)
+        nets.append(nn.Linear(layers[-2], layers[-1])) # 출력층에는 활성화 함수 없음 (회귀 문제)
+        self.net = nn.Sequential(*nets).to(DEVICE) # 모델을 DEVICE로 보냄
+
+    def forward(self, input):
+        return self.net(input)
+
+# ==============================================================================
+# 3. 물리 법칙 (PDE) 및 손실 함수 정의 (T_pc 스케일링, autograd 개선)
+# ==============================================================================
+
+def reaction_rate(T_scaled, cloud_scaled, params):
+    # 아레니우스 반응 속도식 (구름량 반영)
+    A, Ea, R_const = params['A'], params['Ea'], params['R']
+    T_pc_scaled = params['T_pc_scaled'] # 스케일링된 T_pc 사용
+
+    # 스케일링된 T 값으로 임계치 활성화
+    s_T = (T_scaled > T_pc_scaled).float()
+
+    # 구름이 많으면(cloud 값이 크면) 반응 속도가 느려진다고 가정 (1 - cloud_scaled)
+    cloud_factor = (1.0 - cloud_scaled.clamp(0.0, 1.0)) # 0~1 사이 값으로 클램핑
+
+    # T_scaled가 0이 되는 것을 방지하기 위해 clamp 사용 (log, exp 안정성)
+    # T_scaled는 0~1 사이이므로 역스케일링 과정이 필요할 수 있지만,
+    # T_pc_scaled와의 일관성을 위해 여기서는 T_scaled 자체를 사용.
+    # 엄밀하게는 T_scaled를 역스케일링하여 물리 T로 변환 후, 다시 스케일링하는 과정을 거치는 게 정확.
+    # 여기서는 T_scaled가 T_physical / max(T_physical) 과 유사하다고 가정.
+    arrhenius_term = torch.exp(-Ea / (R_const * T_scaled.clamp(min=1e-8) + 1e-8))
+
+    return s_T * A * cloud_factor * arrhenius_term
+
+
+def pde_residual(x, y, t, cloud, model, params):
+    # 입력 텐서를 모두 float32로 변환하고 requires_grad=True 설정
+    # (autograd.grad를 사용할 때 미분 가능한 텐서가 필요)
+    # allow_unused=True 제거! (미분 그래프가 모두 연결되어야 함)
+    inputs = torch.cat([x, y, t, cloud], dim=1).float().requires_grad_(True)
+
+    # 모델로부터 T(온도), F(연료량) 예측
+    outputs = model(inputs)
+    T = outputs[:, 0:1]
+    F = outputs[:, 1:2]
+
+    # 시간에 대한 T, F 1차 미분 (dT/dt, dF/dt)
+    dT_dt = autograd.grad(T, t, grad_outputs=torch.ones_like(T), create_graph=True)[0]
+    dF_dt = autograd.grad(F, t, grad_outputs=torch.ones_like(F), create_graph=True)[0]
+
+    # 공간에 대한 T 1차 미분 (dT/dx, dT/dy)
+    dT_dx = autograd.grad(T, x, grad_outputs=torch.ones_like(T), create_graph=True)[0]
+    dT_dy = autograd.grad(T, y, grad_outputs=torch.ones_like(T), create_graph=True)[0]
+
+    # 공간에 대한 T 2차 미분 (d2T/dx2, d2T/dy2) -> Laplace 연산
+    d2T_dx2 = autograd.grad(dT_dx, x, grad_outputs=torch.ones_like(dT_dx), create_graph=True)[0]
+    d2T_dy2 = autograd.grad(dT_dy, y, grad_outputs=torch.ones_like(dT_dy), create_graph=True)[0]
+
+    lap_T = d2T_dx2 + d2T_dy2
+
+    # 대류 항 (바람 u = (u_x, u_y))
+    u_x, u_y = params['u_x'], params['u_y']
+    convection = u_x * dT_dx + u_y * dT_dy # (u · ∇T)
+
+    # 확산 계수, 열 방출량
+    D, Q = params['D'], params['Q']
+
+    # 반응 속도 k(T_scaled)
+    kT = reaction_rate(T, cloud, params) # T가 이미 스케일링된 T_scaled
+
+    # PDE 잔차 계산
+    # 온도 방정식: dT/dt - (D * ∇²T - u · ∇T + Q * k(T) * F) = 0
+    res_T = dT_dt - (D * lap_T - convection + Q * kT * F)
+    # 연료 방정식: dF/dt + k(T) * F = 0
+    res_F = dF_dt + kT * F
+
+    return res_T, res_F
+
+# ==============================================================================
+# 4. 초기 조건 (IC) 및 경계 조건 (BC) 포인트 생성 (스케일링 값 사용)
+# ==============================================================================
+
+# X_scaled의 min/max를 사용해서 스케일링된 도메인 정보를 가져옴
+# 이전에 X_scaled = scaler_X.fit_transform(X_raw) 했으므로, 범위는 0~1
+x_range_scaled = [0.0, 1.0]
+y_range_scaled = [0.0, 1.0]
+t_range_scaled = [0.0, 1.0]
+cloud_range_scaled = [0.0, 1.0] # cloud_cover도 스케일링되어 0~1
+
+def generate_ic_points(num_points, x_r, y_r, cloud_r, initial_T_sc, initial_F_sc, device):
+    x_ic = torch.rand(num_points, 1, device=device) * (x_r[1] - x_r[0]) + x_r[0]
+    y_ic = torch.rand(num_points, 1, device=device) * (y_r[1] - y_r[0]) + y_r[0]
+    t_ic = torch.zeros(num_points, 1, device=device) # 초기 조건은 t=0
+    cloud_ic = torch.rand(num_points, 1, device=device) * (cloud_r[1] - cloud_r[0]) + cloud_r[0]
+
+    T_ic_target = initial_T_sc * torch.ones(num_points, 1, device=device)
+    F_ic_target = initial_F_sc * torch.ones(num_points, 1, device=device)
+    return x_ic, y_ic, t_ic, cloud_ic, T_ic_target, F_ic_target
+
+def generate_bc_points(num_points, x_r, y_r, t_r, cloud_r, boundary_T_sc, device):
+    points_per_boundary = num_points // 4 + 1 # +1로 혹시 모를 오차 대비
+
+    # 각 경계면(x_min, x_max, y_min, y_max)에 포인트 생성
+    boundaries = []
+
+    # x_min
+    boundaries.append((torch.full((points_per_boundary, 1), x_r[0], device=device),
+                       torch.rand(points_per_boundary, 1, device=device) * (y_r[1] - y_r[0]) + y_r[0],
+                       torch.rand(points_per_boundary, 1, device=device) * (t_r[1] - t_r[0]) + t_r[0],
+                       torch.rand(points_per_boundary, 1, device=device) * (cloud_r[1] - cloud_r[0]) + cloud_r[0]))
+    # x_max
+    boundaries.append((torch.full((points_per_boundary, 1), x_r[1], device=device),
+                       torch.rand(points_per_boundary, 1, device=device) * (y_r[1] - y_r[0]) + y_r[0],
+                       torch.rand(points_per_boundary, 1, device=device) * (t_r[1] - t_r[0]) + t_r[0],
+                       torch.rand(points_per_boundary, 1, device=device) * (cloud_r[1] - cloud_r[0]) + cloud_r[0]))
+    # y_min
+    boundaries.append((torch.rand(points_per_boundary, 1, device=device) * (x_r[1] - x_r[0]) + x_r[0],
+                       torch.full((points_per_boundary, 1), y_r[0], device=device),
+                       torch.rand(points_per_boundary, 1, device=device) * (t_r[1] - t_r[0]) + t_r[0],
+                       torch.rand(points_per_boundary, 1, device=device) * (cloud_r[1] - cloud_r[0]) + cloud_r[0]))
+    # y_max
+    boundaries.append((torch.rand(points_per_boundary, 1, device=device) * (x_r[1] - x_r[0]) + x_r[0],
+                       torch.full((points_per_boundary, 1), y_r[1], device=device),
+                       torch.rand(points_per_boundary, 1, device=device) * (t_r[1] - t_r[0]) + t_r[0],
+                       torch.rand(points_per_boundary, 1, device=device) * (cloud_r[1] - cloud_r[0]) + cloud_r[0]))
+
+    # 모든 경계점 합치기 (num_points에 맞춰 자름)
+    x_bc = torch.cat([b[0] for b in boundaries], dim=0)[:num_points]
+    y_bc = torch.cat([b[1] for b in boundaries], dim=0)[:num_points]
+    t_bc = torch.cat([b[2] for b in boundaries], dim=0)[:num_points]
+    cloud_bc = torch.cat([b[3] for b in boundaries], dim=0)[:num_points]
+
+    T_bc_target = boundary_T_sc * torch.ones_like(x_bc)
+
+    return x_bc, y_bc, t_bc, cloud_bc, T_bc_target
+
+# 스케일링된 IC/BC 포인트 생성
+x_ic_pts, y_ic_pts, t_ic_pts, cloud_ic_pts, T_ic_target_sc, F_ic_target_sc = generate_ic_points(
+    NUM_IC_POINTS, x_range_scaled, y_range_scaled, cloud_range_scaled,
+    PARAMS['IC_INITIAL_T_SCALED'], PARAMS['IC_INITIAL_F_SCALED'], DEVICE
+)
+
+x_bc_pts, y_bc_pts, t_bc_pts, cloud_bc_pts, T_bc_target_sc = generate_bc_points(
+    NUM_BC_POINTS, x_range_scaled, y_range_scaled, t_range_scaled,
+    cloud_range_scaled, PARAMS['BC_BOUNDARY_T_SCALED'], DEVICE
+)
+
+# PDE 잔차 계산을 위한 콜로케이션 포인트 (전체 도메인에서 랜덤 샘플링)
+x_pde_coll = (torch.rand(NUM_COLLOCATION_POINTS, 1, device=DEVICE) *
+              (x_range_scaled[1] - x_range_scaled[0]) + x_range_scaled[0])
+y_pde_coll = (torch.rand(NUM_COLLOCATION_POINTS, 1, device=DEVICE) *
+              (y_range_scaled[1] - y_range_scaled[0]) + y_range_scaled[0])
+t_pde_coll = (torch.rand(NUM_COLLOCATION_POINTS, 1, device=DEVICE) *
+              (t_range_scaled[1] - t_range_scaled[0]) + t_range_scaled[0])
+cloud_pde_coll = (torch.rand(NUM_COLLOCATION_POINTS, 1, device=DEVICE) *
+                  (cloud_range_scaled[1] - cloud_range_scaled[0]) + cloud_range_scaled[0])
+
+
+# ==============================================================================
+# 5. 전체 손실 함수 (모든 손실 가중치 적용)
+# ==============================================================================
+
+def total_loss_function(data_X, data_T, data_F, model, params):
+    # 5-1) 데이터 기반 손실 (Data Loss)
+    # 모델에 입력하여 예측값 얻기
+    inputs_data = data_X # 이미 requires_grad=False로 넘어옴
+    T_pred_data, F_pred_data = model(inputs_data).split(1, dim=1)
+
+    loss_data_T = torch.mean((T_pred_data - data_T)**2)
+    loss_data_F = torch.mean((F_pred_data - data_F)**2)
+    loss_data = loss_data_T + loss_data_F
+
+    # 5-2) PDE 잔차 손실 (Physics Loss)
+    # 콜로케이션 포인트에서 PDE가 0이 되는지를 강제
+    res_T_pde, res_F_pde = pde_residual(
+        x_pde_coll, y_pde_coll, t_pde_coll, cloud_pde_coll, model, params
+    )
+    loss_pde = torch.mean(res_T_pde**2) + torch.mean(res_F_pde**2)
+
+    # 5-3) 초기 조건 손실 (Initial Condition Loss)
+    inputs_ic = torch.cat([x_ic_pts, y_ic_pts, t_ic_pts, cloud_ic_pts], dim=1).float()
+    T_pred_ic, F_pred_ic = model(inputs_ic).split(1, dim=1)
+    loss_ic = torch.mean((T_pred_ic - T_ic_target_sc)**2) + \
+              torch.mean((F_pred_ic - F_ic_target_sc)**2)
+
+    # 5-4) 경계 조건 손실 (Boundary Condition Loss) - 디리클레 경계 조건(온도 고정)만 가정
+    inputs_bc = torch.cat([x_bc_pts, y_bc_pts, t_bc_pts, cloud_bc_pts], dim=1).float()
+    T_pred_bc, _ = model(inputs_bc).split(1, dim=1) # BC는 온도에 대해서만 있다고 가정
+    loss_bc = torch.mean((T_pred_bc - T_bc_target_sc)**2)
+
+    # 5-5) 모든 손실 합산 (가중치 적용)
+    total_loss = params['w_data'] * loss_data + \
+                 params['w_pde'] * loss_pde + \
+                 params['w_ic'] * loss_ic + \
+                 params['w_bc'] * loss_bc
+
+    return total_loss, loss_data.item(), loss_pde.item(), loss_ic.item(), loss_bc.item()
+
+
+# ==============================================================================
+# 6. 학습 루프 (Learning Rate Scheduler, Early Stopping 포함)
+# ==============================================================================
+
+print("\n--- 6. 모델 학습 시작 ---")
+start_time = time.time()
+
+model = PINN(NN_LAYERS)
+optimizer = optim.Adam(model.parameters(), lr=LEARNING_RATE)
+
+# 학습률 스케줄러 (예: 코사인 어닐링)
+scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=NUM_EPOCHS, eta_min=1e-6)
+
+# 학습 기록 리스트
+history = {
+    'train_total_loss': [], 'train_data_loss': [], 'train_pde_loss': [], 'train_ic_loss': [], 'train_bc_loss': [],
+    'val_total_loss': [] # Early Stopping을 위한 검증 손실
+}
+
+# Early Stopping 관련 변수
+best_val_loss = float('inf')
+epochs_no_improve = 0
+early_stop_flag = False
+
+for epoch in range(1, NUM_EPOCHS + 1):
+    # --- 훈련 단계 ---
+    model.train()
+
+    train_total_loss = 0.0
+    train_data_loss = 0.0
+    train_pde_loss = 0.0
+    train_ic_loss = 0.0
+    train_bc_loss = 0.0
+    num_train_batches = 0
+
+    for batch_X, batch_T, batch_F in train_dataloader:
+        optimizer.zero_grad()
+
+        # 총 손실 계산
+        loss, l_data, l_pde, l_ic, l_bc = total_loss_function(batch_X, batch_T, batch_F, model, PARAMS)
+
+        # 역전파 및 가중치 업데이트
+        loss.backward()
+        optimizer.step()
+
+        train_total_loss += loss.item()
+        train_data_loss += l_data
+        train_pde_loss += l_pde
+        train_ic_loss += l_ic
+        train_bc_loss += l_bc
+        num_train_batches += 1
+
+    # 학습률 스케줄러 업데이트
+    scheduler.step()
+
+    # 에폭별 평균 훈련 손실 기록
+    if num_train_batches > 0:
+        history['train_total_loss'].append(train_total_loss / num_train_batches)
+        history['train_data_loss'].append(train_data_loss / num_train_batches)
+        history['train_pde_loss'].append(train_pde_loss / num_train_batches)
+        history['train_ic_loss'].append(train_ic_loss / num_train_batches)
+        history['train_bc_loss'].append(train_bc_loss / num_train_batches)
+    else: # 훈련 데이터가 없을 경우 예외 처리
+        print("경고: 훈련 데이터가 없습니다.")
+        early_stop_flag = True # 학습 중단
+        break
+
+    # --- 검증 단계 ---
+    model.eval() # 모델을 평가 모드로 설정
+    val_total_loss = 0.0
+    num_val_batches = 0
+    with torch.no_grad(): # 검증 단계에서는 그래디언트 계산 비활성화
+        for batch_X_val, batch_T_val, batch_F_val in val_dataloader:
+            # 검증 데이터에 대한 총 손실 계산
+            val_loss, _, _, _, _ = total_loss_function(batch_X_val, batch_T_val, batch_F_val, model, PARAMS)
+            val_total_loss += val_loss.item()
+            num_val_batches += 1
+
+    # 에폭별 평균 검증 손실 기록
+    if num_val_batches > 0:
+        history['val_total_loss'].append(val_total_loss / num_val_batches)
+    else: # 검증 데이터가 없을 경우 예외 처리
+        print("경고: 검증 데이터가 없습니다.")
+        break
+
+    # --- Early Stopping 체크 ---
+    current_val_loss = history['val_total_loss'][-1]
+    if current_val_loss < best_val_loss - MIN_DELTA: # 손실 개선
+        best_val_loss = current_val_loss
+        epochs_no_improve = 0
+        # torch.save(model.state_dict(), 'best_pinn_model.pth') # 모델 저장
+    else: # 손실 개선 없음
+        epochs_no_improve += 1
+        if epochs_no_improve >= PATIENCE:
+            print(f"🚨 Early Stopping! {PATIENCE} 에폭 동안 검증 손실 개선 없음.")
+            early_stop_flag = True
+            break
+
+    # --- 로그 출력 ---
+    if epoch % 100 == 0 or epoch == 1:
+        print(f"Epoch {epoch}/{NUM_EPOCHS} | "
+              f"LR: {optimizer.param_groups[0]['lr']:.2e} | "
+              f"Train Loss: {history['train_total_loss'][-1]:.6f} | "
+              f"Val Loss: {history['val_total_loss'][-1]:.6f} | "
+              f"(Data: {history['train_data_loss'][-1]:.4f}, "
+              f"PDE: {history['train_pde_loss'][-1]:.4f}, "
+              f"IC: {history['train_ic_loss'][-1]:.4f}, "
+              f"BC: {history['train_bc_loss'][-1]:.4f})")
+
+    if early_stop_flag:
+        break
+
+end_time = time.time()
+print(f"--- 6. 모델 학습 완료! (총 학습 시간: {end_time - start_time:.2f} 초) ---")
+
+# ==============================================================================
+# 7. 예측 및 결과 시각화 (개선: 실제 스케일로 역변환, Matplotlib 사용)
+# ==============================================================================
+
+print("\n--- 7. 예측 및 결과 시각화 시작 ---")
+
+model.eval() # 모델을 평가 모드로 설정
+with torch.no_grad(): # 그래디언트 계산 비활성화 (메모리 절약, 속도 향상)
+    # 2D 시각화를 위한 예측 그리드 생성
+    num_x_points = 50 # X축 포인트 수
+    num_y_points = 50 # Y축 포인트 수
+    num_t_slices = 5 # 시각화할 시간 스텝 수
+
+    # 스케일링된 범위 내에서 예측 포인트 생성
+    x_pred_grid = torch.linspace(x_range_scaled[0], x_range_scaled[1], num_x_points, device=DEVICE)
+    y_pred_grid = torch.linspace(y_range_scaled[0], y_range_scaled[1], num_y_points, device=DEVICE)
+    t_pred_slices = torch.linspace(t_range_scaled[0], t_range_scaled[1], num_t_slices, device=DEVICE)
+
+    # 시간 변화에 따른 구름량 변화가 없다고 가정하고 평균 구름량 또는 특정 값으로 고정 (예시)
+    mean_cloud_scaled = X_tensor[:, 3].mean().item() if X_tensor.shape[0] > 0 else 0.5
+    cloud_fixed_pred = torch.full((num_x_points * num_y_points, 1), mean_cloud_scaled, device=DEVICE)
+
+    # Figure 설정 (matplotlib 사용)
+    fig, axes = plt.subplots(num_t_slices, 2, figsize=(12, 5 * num_t_slices)) # 각 시간 슬라이스당 온도, 연료 2개 플롯
+
+    if num_t_slices == 1: # 슬라이스가 하나일 때 axes 타입이 달라지는 것 처리
+        axes = np.array([axes])
+
+    for i, t_val_scaled in enumerate(t_pred_slices):
+        # 2D 그리드 생성
+        X_mesh, Y_mesh = torch.meshgrid(x_pred_grid, y_pred_grid, indexing='ij')
+
+        # 모델 입력 형태로 변환
+        x_flat = X_mesh.flatten().unsqueeze(1)
+        y_flat = Y_mesh.flatten().unsqueeze(1)
+        t_flat = t_val_scaled.repeat(x_flat.shape[0]).unsqueeze(1)
+
+        # 고정된 구름량 사용
+        c_flat = cloud_fixed_pred[:x_flat.shape[0]]
+
+        pred_inputs = torch.cat([x_flat, y_flat, t_flat, c_flat], dim=1)
+
+        # 모델 예측 (스케일링된 값)
+        pred_outputs_scaled = model(pred_inputs)
+        pred_T_scaled = pred_outputs_scaled[:, 0:1].cpu().numpy()
+        pred_F_scaled = pred_outputs_scaled[:, 1:2].cpu().numpy()
+
+        # 예측값을 물리 스케일로 역변환
+        pred_TF_combined_scaled = np.hstack((pred_T_scaled, pred_F_scaled))
+        pred_TF_original = scaler_TF.inverse_transform(pred_TF_combined_scaled)
+
+        pred_T_original = pred_TF_original[:, 0].reshape(num_x_points, num_y_points)
+        pred_F_original = pred_TF_original[:, 1].reshape(num_x_points, num_y_points)
+
+        # 실제 시간 값을 얻기 위해 scaler_X 사용 (t 컬럼의 스케일링 범위)
+        # scaler_X.inverse_transform([[0,0,t_val_scaled.item(),0]])[0,2]
+        # x, y, t, cloud 순서이므로, t 인덱스(2)에 t_val_scaled를 넣고 나머지는 0 (dummy)
+        dummy_input = np.zeros((1, scaler_X.n_features_in_))
+        dummy_input[0, 2] = t_val_scaled.item()
+        t_original_val = scaler_X.inverse_transform(dummy_input)[0, 2]
+
+
+        # 시각화
+        ax_T = axes[i, 0]
+        im_T = ax_T.imshow(pred_T_original, origin='lower', cmap='hot',
+                           extent=[x_range_scaled[0], x_range_scaled[1], y_range_scaled[0], y_range_scaled[1]])
+        ax_T.set_title(f'Temp at t={t_original_val:.2f}')
+        ax_T.set_xlabel('X (Scaled)')
+        ax_T.set_ylabel('Y (Scaled)')
+        fig.colorbar(im_T, ax=ax_T, label='Temperature (K)')
+
+        ax_F = axes[i, 1]
+        im_F = ax_F.imshow(pred_F_original, origin='lower', cmap='gray',
+                           extent=[x_range_scaled[0], x_range_scaled[1], y_range_scaled[0], y_range_scaled[1]])
+        ax_F.set_title(f'Fuel at t={t_original_val:.2f}')
+        ax_F.set_xlabel('X (Scaled)')
+        ax_F.set_ylabel('Y (Scaled)')
+        fig.colorbar(im_F, ax=ax_F, label='Fuel')
+
+    plt.tight_layout()
+    plt.show()
+
+print("--- 7. 예측 및 결과 시각화 완료 ---")
+
+print("\n🎉 모든 산불 확산 예측 PINN 코드가 실행되었습니다! 🎉")
